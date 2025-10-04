@@ -143,10 +143,6 @@ impl ZmqActiveMessageManager {
         cancel_token: CancellationToken,
         _builder: ZmqActiveMessageManagerBuilder,
     ) -> Result<Self> {
-        // Create a child token so the manager can independently cancel on shutdown
-        // while still respecting cancellation from the parent token
-        let internal_cancel_token = cancel_token.child_token();
-
         let instance_id = InstanceId::new_v4();
 
         let context = tmq::Context::new();
@@ -226,7 +222,7 @@ impl ZmqActiveMessageManager {
             state: state.clone(),
             client: client.clone(),
             handler_events_tx: handler_events_tx.clone(),
-            cancel_token: internal_cancel_token,
+            cancel_token: cancel_token.clone(),
             receiver_task: Arc::new(Mutex::new(None)),
             ack_cleanup_task: Arc::new(Mutex::new(None)),
             message_task_tracker,
@@ -244,27 +240,27 @@ impl ZmqActiveMessageManager {
         let _tcp_reader_task = tokio::spawn(Self::transport_reader_task(
             tcp_transport,
             message_tx.clone(),
-            manager.cancel_token.clone(),
+            cancel_token.clone(),
             "TCP".to_string(),
         ));
 
         let _ipc_reader_task = tokio::spawn(Self::transport_reader_task(
             ipc_transport,
             message_tx,
-            manager.cancel_token.clone(),
+            cancel_token.clone(),
             "IPC".to_string(),
         ));
 
         // Spawn main receive loop that reads from merged channel
         let receiver_task = tokio::spawn(Self::receive_loop(
             message_rx,
-            manager.cancel_token.clone(),
+            cancel_token.clone(),
             manager.message_router.clone(),
         ));
 
         let ack_cleanup_task = tokio::spawn(Self::ack_cleanup_loop(
             response_manager.clone(),
-            manager.cancel_token.clone(),
+            cancel_token.clone(),
         ));
 
         // Store the task handles
@@ -286,24 +282,35 @@ impl ZmqActiveMessageManager {
         debug!("Starting {} transport reader task", transport_name);
 
         loop {
+            // Check for cancellation first
+            if cancel_token.is_cancelled() {
+                debug!("{} transport reader task cancelled", transport_name);
+                break;
+            }
+
+            // Use a timeout on receive to allow periodic cancellation checks
             tokio::select! {
                 _ = cancel_token.cancelled() => {
                     debug!("{} transport reader task cancelled", transport_name);
                     break;
                 }
 
-                result = transport.receive() => {
+                result = tokio::time::timeout(Duration::from_millis(50), transport.receive()) => {
                     match result {
-                        Ok(message) => {
+                        Ok(Ok(message)) => {
                             debug!("Received message on {} transport", transport_name);
                             if message_tx.send(message).is_err() {
                                 debug!("{} transport reader: message channel closed", transport_name);
                                 break;
                             }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             error!("Failed to receive message on {} transport: {}", transport_name, e);
                             break;
+                        }
+                        Err(_) => {
+                            // Timeout - loop around to check cancellation
+                            continue;
                         }
                     }
                 }
@@ -481,6 +488,10 @@ impl ActiveMessageManager for ZmqActiveMessageManager {
         debug!("Waiting for all message handlers to complete");
         self.message_task_tracker.close();
         self.message_task_tracker.wait().await;
+
+        // Disconnect all peer connections and clean up transport workers
+        debug!("Shutting down all peer connections");
+        self.client.shutdown_connections().await;
 
         info!("ZmqActiveMessageManager shutdown complete");
         Ok(())

@@ -171,16 +171,25 @@ impl ThinTransport for ZmqThinTransport {
     }
 
     async fn disconnect(&self, endpoint: &str) -> Result<()> {
-        if let Some((_, (tx, handle))) = self.connections.remove(endpoint) {
+        if let Some((_, (tx, _handle))) = self.connections.remove(endpoint) {
             // Drop the sender to signal worker to shut down
             drop(tx);
 
             // Wait for worker to finish
-            // Need to get inner handle from Arc
-            if let Ok(handle_inner) = Arc::try_unwrap(handle) {
-                handle_inner.abort();
-                let _ = handle_inner.await;
-            }
+            // Try to get inner handle from Arc, but if that fails (multiple refs),
+            // just abort it anyway
+            // match Arc::try_unwrap(handle) {
+            //     Ok(handle_inner) => {
+            //         handle_inner.abort();
+            //         let _ = handle_inner.await;
+            //     }
+            //     Err(handle_arc) => {
+            //         // Still have multiple references, abort it anyway
+            //         handle_arc.abort();
+            //         // Can't await because we don't own it, give it a moment to stop
+            //         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            //     }
+            // }
 
             debug!("Disconnected from {}", endpoint);
         }
