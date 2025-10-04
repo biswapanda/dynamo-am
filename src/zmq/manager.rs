@@ -295,22 +295,26 @@ impl ZmqActiveMessageManager {
                     break;
                 }
 
-                result = tokio::time::timeout(Duration::from_millis(50), transport.receive()) => {
+                timeout_result = tokio::time::timeout(Duration::from_millis(50), transport.receive()) => {
+                    let result = match timeout_result {
+                        Ok(r) => r,
+                        Err(_) => {
+                            // Timeout - loop around to check cancellation
+                            continue;
+                        }
+                    };
+
                     match result {
-                        Ok(Ok(message)) => {
+                        Ok(message) => {
                             debug!("Received message on {} transport", transport_name);
                             if message_tx.send(message).is_err() {
                                 debug!("{} transport reader: message channel closed", transport_name);
                                 break;
                             }
                         }
-                        Ok(Err(e)) => {
+                        Err(e) => {
                             error!("Failed to receive message on {} transport: {}", transport_name, e);
                             break;
-                        }
-                        Err(_) => {
-                            // Timeout - loop around to check cancellation
-                            continue;
                         }
                     }
                 }
